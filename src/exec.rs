@@ -731,10 +731,10 @@ async fn background_watch(
         );
 }
 
-/// What a background watcher learned about a detached part, for the
-/// owning request loop to reconcile into its pending/committed
-/// accounting (a detached part that failed used to stay reserved as
-/// pending for the rest of the request).
+/// The terminal outcome of a detached part, written by its
+/// background watcher for the owning request.  The request folds it
+/// into its totals: a failed part gives its reservation back, a
+/// completed part is counted as delivered.
 #[derive(Clone)]
 pub struct DetachedOutcomeRecord {
     pub failed: bool,

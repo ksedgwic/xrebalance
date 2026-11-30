@@ -87,10 +87,11 @@ def test_failed_part_releases_reservation_inside_the_loop(
     t, res = start_request(l1, src, scid_fill, 'detached-fail')
 
     # Round 1's part is held at l2 and detaches when its window
-    # closes; round 2's part is held next.  Fail ONLY the round-1
-    # part, while the round-2 part is still in flight: routing stays
-    # alive for later rounds, and the failure's reservation is
-    # released mid-request.
+    # closes; round 2's part is held next.  Fail only the round-1
+    # part, while the round-2 part is still in flight.  The failure
+    # is a temporary_node_failure, so the plugin disables l2 and the
+    # next round finds no route; that round still starts, and its
+    # line shows the reservation released inside the request.
     wait_for(lambda: len(l2.rpc.call('held-htlcs')['held']) >= 2)
     first = l2.rpc.call('held-htlcs')['held'][0]
     failed = l2.rpc.call('fail-htlc', {'payment_hash': first})

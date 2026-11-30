@@ -220,6 +220,19 @@ immediately), defaulting to the `xrebalance-part-wait` option —
 and parts still pending continue on their own; their notifications
 arrive when they resolve.
 
+A part still pending when its round's window closes stays reserved
+while it is in flight: its amount, its fee under a `maxfee_msat`
+budget, and its share of the per-channel caps count as committed, so
+a later round does not plan them again.  Each round, and the
+response, first take in the parts that have resolved since.  A part
+that failed gives its reservation back, and the next round can plan
+that amount again.  A part that completed is added to the delivered
+and fee totals and keeps its share of the caps.  The `summary` counts
+such a part at its outcome, while its entry under `rounds` keeps the
+pending status it had when its round ended; `pending_msat` and
+`parts_pending` cover only the parts still in flight when the
+response is built.
+
 ## Checking on it
 
     lightning-cli xrebalance-stats
