@@ -502,11 +502,11 @@ impl RequestTotals {
                 .or_default();
             *dst = dst.saturating_sub(rec.planned_msat);
             self.parts_failed += 1;
-            // A late liquidity failure must reach the retry-stop
-            // ledger with the reservation it refunds: without the
-            // entry, a later solve re-plans the failed route one msat
-            // lower, round after round, and burns maxrounds under the
-            // request gate (retries_liquidity_failures).
+            // A liquidity failure enters the retry-stop ledger with
+            // the amount it gives back.  Without the entry a later
+            // plan could repeat the failed route a little lower,
+            // round after round up to maxrounds, with the request
+            // gate held (retries_liquidity_failures).
             if let Some(path) = &rec.liquidity_failed_path {
                 self.liquidity_failed.insert(path.clone(), rec.planned_msat);
             }
@@ -1300,7 +1300,7 @@ mod tests {
         summarize_rounds, try_claim, Claim, ClaimVerdict, RequestTotals,
     };
     use serde_json::json;
-    use std::collections::{HashMap, HashSet};
+    use std::collections::HashMap;
 
     /// A detached-part record with every field the fold reads.
     fn record(failed: bool, liquidity_path: Option<Vec<&str>>) -> DetachedOutcomeRecord {
