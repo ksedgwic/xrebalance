@@ -233,6 +233,21 @@ pending status it had when its round ended; `pending_msat` and
 `parts_pending` cover only the parts still in flight when the
 response is built.
 
+`more_to_explore_now` in the response says whether the same request,
+sent again right away, could end differently.  It is `false` when the
+request delivered nothing, left nothing pending, and nothing changed
+after its last plan: nothing was recorded and no late part gave its
+reservation back.  The next request would then start from the same
+balances and plan the same routes, so a caller can wait before
+repeating it.  The last plan decides, not the whole request: a
+request that failed parts in round 1 and then found no route, or only
+repeats of the routes it had failed, has already planned with what
+round 1 recorded and reports `false`.  `false` holds only for now: a
+channel balance that moves, or a recorded constraint that expires,
+changes the next plan.  Every other outcome reports `true`, including
+a request ended by an error in a later round.  A request with
+`maxrounds=1` returns its single round without the field.
+
 ## Checking on it
 
     lightning-cli xrebalance-stats

@@ -468,6 +468,16 @@ def test_min_part_floor(node_factory, bitcoind, plugin_opts):
     assert res['routes'] == [], res
     assert res['delivered_msat'] == 0, res
 
+    # Sent for real, the request plans no part in round 1.  Nothing
+    # moved and nothing was recorded, so the same request again
+    # would end the same.
+    res = l1.rpc.xrebalance(sources=[src], destinations=[scid_fill],
+                            amount_msat=100_000, maxfee_msat=5_000,
+                            label='floored')
+    assert res['stop_reason'].startswith('no further routes'), res
+    assert res['rounds_run'] == 1, res
+    assert res['more_to_explore_now'] is False, res
+
     # Floor below the ask: plans normally, and every planned part
     # delivers at least the floor.
     l1.rpc.setconfig('xrebalance-min-part-msat', 60_000)
@@ -746,6 +756,10 @@ def test_retry_stop(node_factory, bitcoind, plugin_opts):
         'stalled: every planned part retries a route'), res
     assert res['rounds_run'] == 1, res
     assert res['delivered_msat'] == 0, res
+    # Round 1's failure was recorded before the last plan, and that
+    # plan held only the retry: the same request again would plan
+    # nothing new.
+    assert res['more_to_explore_now'] is False, res
     # The estimate never saw the shave: the known channel scores 1.
     assert l1.daemon.is_in_log(
         r"req shave: part +1/ +1 failed.*, 100.0% probability")
@@ -783,6 +797,8 @@ def test_maxrounds(node_factory, bitcoind, plugin_opts):
     assert 2 <= res['rounds_run'] <= 4, res
     assert res['delivered_msat'] >= 500_000_000, res
     assert res['stop_reason'], res
+    # Liquidity moved, so the same request again starts elsewhere.
+    assert res['more_to_explore_now'] is True, res
     assert res['summary']['rounds'] == res['rounds_run'], res
     assert res['summary']['delivered_msat'] == res['delivered_msat'], res
     assert res['summary']['parts_complete'] >= 1, res

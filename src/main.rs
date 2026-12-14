@@ -221,7 +221,8 @@ pub struct State {
     /// Counts every feedback write (informs, exclusions, policy
     /// stores, node disables).  A round that moves nothing and
     /// leaves this unchanged would replan identically: the loop
-    /// stops instead (the stall check).
+    /// stops instead (the stall check).  The response's
+    /// more_to_explore_now reads it the same way.
     pub feedback_writes: Arc<AtomicU64>,
     /// payment_hash (hex) -> claim, consulted by htlc_accepted.
     pub claims: Arc<Mutex<HashMap<String, Claim>>>,
@@ -526,8 +527,9 @@ impl RequestTotals {
     /// more before the response is rendered, so the pending fields
     /// report only what is still in flight.  A liquidity-class
     /// failure also enters the retry-stop ledger with the
-    /// reservation it refunds.
-    fn reconcile(&mut self, state: &State, known: &mut HashSet<String>, req: &str) {
+    /// reservation it refunds.  Returns whether any outcome was
+    /// folded.
+    fn reconcile(&mut self, state: &State, known: &mut HashSet<String>, req: &str) -> bool {
         let mut records = state
             .detached_outcomes
             .lock()
@@ -537,6 +539,7 @@ impl RequestTotals {
             .filter(|h| records.contains_key(*h))
             .cloned()
             .collect();
+        let folded = !done.is_empty();
         for hash in done {
             let rec = records.remove(&hash).expect("checked present");
             known.remove(&hash);
@@ -547,11 +550,47 @@ impl RequestTotals {
                 eng(self.pending_msat)
             );
         }
+        folded
     }
 
     /// Settled plus in-flight: what the request has committed so far.
     fn committed_msat(&self) -> u64 {
         self.delivered_msat.saturating_add(self.pending_msat)
+    }
+}
+
+/// How a multi-round request ended, as far as the same request sent
+/// again is concerned.
+struct RequestEnd {
+    delivered_msat: u64,
+    /// Still in flight when the response is built.
+    pending_msat: u64,
+    /// A feedback write landed after the last plan started.
+    learned_since_plan: bool,
+    /// A detached part's outcome was folded into the totals after
+    /// the last plan started: a failure gave its reservation back.
+    folded_since_plan: bool,
+    /// A later round's planning or execution error ended the loop.
+    ended_by_error: bool,
+}
+
+impl RequestEnd {
+    /// Whether the same request, sent again right away, could end
+    /// differently.  False only when the request ended where the
+    /// next one would start: nothing delivered and nothing in flight,
+    /// so the balances are unchanged, and nothing new since its last
+    /// plan, so the next plan would be that one again.  The last plan
+    /// decides, not the whole request: one that learned in an early
+    /// round and then found no route, or only retries of routes it
+    /// had failed, has already planned with what it learned.  False
+    /// holds only for now -- a balance that moves or a learned fact
+    /// that expires changes the next plan.
+    fn more_to_explore_now(&self) -> bool {
+        self.delivered_msat > 0
+            || self.pending_msat > 0
+            || self.learned_since_plan
+            || self.folded_since_plan
+            || self.ended_by_error
     }
 }
 
@@ -659,10 +698,18 @@ async fn xrebalance(
     // reservation instead of sitting as pending to the end of the
     // request.
     let mut detached_known: HashSet<String> = HashSet::new();
+    // For more_to_explore_now: the feedback count when the latest
+    // plan started, whether a detached part was folded since, and
+    // whether an error ended the loop.  The count is shared with the
+    // watchers of earlier requests' late parts; a write of theirs
+    // changes what the next plan sees just the same.
+    let mut fb_at_plan = state.feedback_writes.load(Ordering::Relaxed);
+    let mut folded_since_plan = false;
+    let mut ended_by_error = false;
 
     loop {
         round += 1;
-        totals.reconcile(state, &mut detached_known, &req);
+        folded_since_plan |= totals.reconcile(state, &mut detached_known, &req);
         // Amounts still in flight count as committed: if a straggler
         // later fails, this request under-delivers rather than
         // double-spending its liquidity on a retry.
@@ -686,13 +733,15 @@ async fn xrebalance(
         // Per-target limits are one pot across the rounds too.
         draw_down(&mut round_params.sources, &totals.source_committed);
         draw_down(&mut round_params.destinations, &totals.dest_committed);
-        let fb_before = state.feedback_writes.load(Ordering::Relaxed);
+        fb_at_plan = state.feedback_writes.load(Ordering::Relaxed);
+        folded_since_plan = false;
         let planned = match plan::plan(state, &round_params).await {
             Ok(p) => p,
             // A later round must not turn work already done into an
             // RPC error; report what happened instead.
             Err(e) if round > 1 => {
                 stop_reason = format!("round {round} planning failed: {e}");
+                ended_by_error = true;
                 break;
             }
             Err(e) => return Err(e),
@@ -733,6 +782,7 @@ async fn xrebalance(
             Ok(o) => o,
             Err(e) if round > 1 => {
                 stop_reason = format!("round {round} execution failed: {e}");
+                ended_by_error = true;
                 break;
             }
             Err(e) => return Err(e),
@@ -766,7 +816,7 @@ async fn xrebalance(
         }
         if outcome.delivered_msat == 0
             && outcome.pending_msat == 0
-            && state.feedback_writes.load(Ordering::Relaxed) == fb_before
+            && state.feedback_writes.load(Ordering::Relaxed) == fb_at_plan
         {
             // Nothing moved and nothing was learned: the next solve
             // would be identical.
@@ -788,7 +838,16 @@ async fn xrebalance(
     );
     // Once more, so a failure that landed after the last round is
     // not reported as pending in the response.
-    totals.reconcile(state, &mut detached_known, &req);
+    folded_since_plan |= totals.reconcile(state, &mut detached_known, &req);
+    // A watcher writes its part's feedback before the record folded
+    // above, so a part no longer pending has its write counted here.
+    let end = RequestEnd {
+        delivered_msat: totals.delivered_msat,
+        pending_msat: totals.pending_msat,
+        learned_since_plan: state.feedback_writes.load(Ordering::Relaxed) != fb_at_plan,
+        folded_since_plan,
+        ended_by_error,
+    };
     // The parts still pending at response time are exactly this
     // request's detached parts without a terminal outcome yet.
     let summary = summarize_rounds(&rounds, &totals, detached_known.len() as u64);
@@ -798,6 +857,7 @@ async fn xrebalance(
         "amount_msat": parsed.amount_msat,
         "rounds_run": rounds.len(),
         "stop_reason": stop_reason,
+        "more_to_explore_now": end.more_to_explore_now(),
         "delivered_msat": totals.delivered_msat,
         "fee_msat": totals.fee_msat,
         "fee_ppm": plan::fee_ppm(totals.fee_msat, totals.delivered_msat),
@@ -1301,7 +1361,7 @@ mod tests {
     use super::exec::DetachedOutcomeRecord;
     use super::{
         draw_down, eng, layer_counts, percent, secs_until_next_hour, spec::ChanSpec, stats_line,
-        summarize_rounds, try_claim, Claim, ClaimVerdict, RequestTotals,
+        summarize_rounds, try_claim, Claim, ClaimVerdict, RequestEnd, RequestTotals,
     };
     use serde_json::json;
     use std::collections::HashMap;
@@ -1401,6 +1461,57 @@ mod tests {
         assert_eq!(specs[2].max_msat, Some(0));
         // Untouched targets keep their full cap.
         assert_eq!(specs[3].max_msat, Some(700));
+    }
+
+    /// A request that ended with nothing delivered, nothing in
+    /// flight and nothing new since its last plan.
+    fn settled() -> RequestEnd {
+        RequestEnd {
+            delivered_msat: 0,
+            pending_msat: 0,
+            learned_since_plan: false,
+            folded_since_plan: false,
+            ended_by_error: false,
+        }
+    }
+
+    // The next identical request would start from the same balances
+    // and plan the same: nothing more to explore now.
+    #[test]
+    fn nothing_moved_and_nothing_new_leaves_nothing_to_explore() {
+        assert!(!settled().more_to_explore_now());
+    }
+
+    // Each of the five alone gives the next request something
+    // different: a moved or reserved balance, a new fact, a
+    // reservation given back, or an error in place of an outcome.
+    #[test]
+    fn any_change_leaves_more_to_explore() {
+        let ends = [
+            RequestEnd {
+                delivered_msat: 1,
+                ..settled()
+            },
+            RequestEnd {
+                pending_msat: 1,
+                ..settled()
+            },
+            RequestEnd {
+                learned_since_plan: true,
+                ..settled()
+            },
+            RequestEnd {
+                folded_since_plan: true,
+                ..settled()
+            },
+            RequestEnd {
+                ended_by_error: true,
+                ..settled()
+            },
+        ];
+        for end in ends {
+            assert!(end.more_to_explore_now());
+        }
     }
 
     #[test]

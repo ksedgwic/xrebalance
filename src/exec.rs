@@ -233,8 +233,8 @@ fn erring_hop_index(part: &Part, data: &Value) -> Option<usize> {
 }
 
 /// Count one feedback write toward the request loop's stall check
-/// (main.rs): a round that moves nothing and bumps nothing would
-/// replan identically.
+/// and the response's more_to_explore_now (main.rs): a round that
+/// moves nothing and bumps nothing would replan identically.
 fn note_feedback(state: &State) {
     state.feedback_writes.fetch_add(1, Ordering::Relaxed);
 }
