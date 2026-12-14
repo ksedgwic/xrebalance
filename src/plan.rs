@@ -34,7 +34,8 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::spec::{bound_with_unit_slack, flow_unit_msat, unit_headroom_msat};
+use crate::repeat::Balance;
+use crate::spec::{bound_with_unit_slack, flow_unit_msat, unit_headroom_msat, ChanSpec};
 use crate::{State, XRebalanceParams};
 
 /// The stand-in destination node id.  Not a valid curve point; must
@@ -96,6 +97,8 @@ struct Chan {
     peer_id: String,
     spendable_msat: u64,
     receivable_msat: u64,
+    /// The channel's capacity.
+    total_msat: u64,
     /// The peer's advertised policy toward us, if known.
     remote_update: Option<Value>,
     /// The alias the peer assigned for onions naming this channel
@@ -586,8 +589,10 @@ pub async fn plan(state: &State, params: &XRebalanceParams) -> Result<PlanResult
     if ensure_persistent_layer(&mut rpc).await? {
         // The layer was absent (fresh node, or an external
         // askrene-remove-layer): anything the coalescer remembers
-        // having written is gone with it.
+        // having written is gone with it, and so is what the
+        // remembered requests were planned against.
         state.coalescer.lock().expect("coalescer lock").clear();
+        state.repeats.lock().expect("repeats lock").clear();
     }
     let cutoff = now_secs().saturating_sub(state.constraint_age.load(Ordering::Relaxed));
     call(
@@ -734,6 +739,7 @@ async fn local_channels(rpc: &mut ClnRpc) -> Result<Local, Error> {
                 peer_id: peer_id.to_owned(),
                 spendable_msat: ch["spendable_msat"].as_u64().unwrap_or(0),
                 receivable_msat: ch["receivable_msat"].as_u64().unwrap_or(0),
+                total_msat: ch["total_msat"].as_u64().unwrap_or(0),
                 remote_update: ch["updates"]["remote"]
                     .as_object()
                     .is_some()
@@ -749,6 +755,39 @@ async fn local_channels(rpc: &mut ClnRpc) -> Result<Local, Error> {
         );
     }
     Ok(Local { usable, fence })
+}
+
+/// What a request's channels can move right now, in the order of
+/// its repeat key: the sources' spendable amounts, then the
+/// destinations' receivable amounts, each list by scid.  A channel
+/// that is not usable reads as None.
+pub async fn channel_balances(
+    state: &State,
+    sources: &[ChanSpec],
+    destinations: &[ChanSpec],
+) -> Result<Vec<Balance>, Error> {
+    let mut rpc = ClnRpc::new(&state.rpc_path)
+        .await
+        .map_err(|e| anyhow!("connecting to lightningd rpc: {e}"))?;
+    let chans = local_channels(&mut rpc).await?.usable;
+    let read = |specs: &[ChanSpec], amount: fn(&Chan) -> u64| {
+        let mut balances: Vec<Balance> = specs
+            .iter()
+            .map(|spec| {
+                let chan = chans.get(&spec.scid);
+                Balance {
+                    scid: spec.scid.clone(),
+                    msat: chan.map(amount),
+                    capacity_msat: chan.map_or(0, |c| c.total_msat),
+                }
+            })
+            .collect();
+        balances.sort_by(|a, b| a.scid.cmp(&b.scid));
+        balances
+    };
+    let mut balances = read(sources, |c| c.spendable_msat);
+    balances.extend(read(destinations, |c| c.receivable_msat));
+    Ok(balances)
 }
 
 /// Make sure the persistent constraint layer exists. Returns true when

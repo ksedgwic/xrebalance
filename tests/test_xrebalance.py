@@ -806,6 +806,85 @@ def test_maxrounds(node_factory, bitcoind, plugin_opts):
     l1.daemon.wait_for_log(r"req tenacious: finished after \d+ round")
 
 
+def test_repeat_skip(node_factory, bitcoind, plugin_opts):
+    """A request that ended with nothing more to explore is
+    remembered, and the same request sent again within the repeat
+    wait is answered without a plan.  Each request has its own entry.
+    The entry ends when a balance on one of the request's channels
+    moves by 1% of the channel's capacity.  repeat_wait=0 on a
+    request, or the option at 0, plans regardless.
+    """
+    l1, l2, l3 = node_factory.line_graph(
+        3, wait_for_announce=True,
+        opts=[plugin_opts, {}, {}])
+    scid_fill, _ = l3.fundchannel(l1, announce_channel=False)
+
+    def source():
+        return only_one(l1.rpc.listpeerchannels(l2.info['id'])['channels'])
+
+    src = source()['short_channel_id']
+    wait_for(lambda: 'remote' in only_one(
+        l1.rpc.listpeerchannels(l3.info['id'])['channels']).get('updates', {}))
+
+    # A floor above the ask: no part can be planned, and nothing is
+    # recorded.
+    l1.rpc.setconfig('xrebalance-min-part-msat', 200_000)
+    ask = dict(sources=[src], destinations=[scid_fill],
+               amount_msat=100_000, maxfee_msat=5_000)
+    res = l1.rpc.xrebalance(**ask, label='first')
+    assert res['status'] == 'executed', res
+    assert res['rounds_run'] == 1, res
+    assert res['more_to_explore_now'] is False, res
+
+    # The same request again is answered from the table.
+    res = l1.rpc.xrebalance(**ask, label='again')
+    assert res['status'] == 'skipped', res
+    assert res['label'] == 'again', res
+    assert res['stop_reason'].startswith(
+        'skipped: the same request reported nothing more to explore'), res
+    assert res['rounds_run'] == 0, res
+    assert res['more_to_explore_now'] is False, res
+    assert res['delivered_msat'] == 0, res
+    assert res['summary']['rounds'] == 0, res
+    assert res['summary']['parts'] == 0, res
+    l1.daemon.wait_for_log(
+        r"req again: finished after 0 round\(s\): skipped: the same request")
+
+    # A dryrun is planned, and so is a request that asks for it.
+    res = l1.rpc.xrebalance(**ask, dryrun=True)
+    assert res['routes'] == [], res
+    res = l1.rpc.xrebalance(**ask, repeat_wait=0, label='forced')
+    assert res['status'] == 'executed', res
+    assert res['rounds_run'] == 1, res
+
+    # A request that differs is planned once and has its own entry;
+    # the first request's entry stays.
+    other = dict(ask, amount_msat=90_000)
+    assert l1.rpc.xrebalance(**other)['status'] == 'executed'
+    assert l1.rpc.xrebalance(**other)['status'] == 'skipped'
+    assert l1.rpc.xrebalance(**ask)['status'] == 'skipped'
+    stats = l1.rpc.call('xrebalance-stats')
+    assert stats['options']['repeat_wait'] == 1800, stats
+    assert stats['repeats'] == {'remembered': 2, 'skipped': 3}, stats
+
+    # The source pays away 2% of its capacity: the request is planned
+    # again, and remembered with the new balance.
+    before = source()
+    assert before['total_msat'] == 1_000_000_000, before
+    l1.pay(l2, 20_000_000)
+    wait_for(lambda: source()['htlcs'] == []
+             and source()['spendable_msat']
+             <= before['spendable_msat'] - 20_000_000)
+    res = l1.rpc.xrebalance(**ask, label='moved')
+    assert res['status'] == 'executed', res
+    assert l1.rpc.xrebalance(**ask)['status'] == 'skipped'
+
+    # With the option at 0 nothing is skipped.
+    l1.rpc.setconfig('xrebalance-repeat-wait', 0)
+    assert l1.rpc.xrebalance(**ask)['status'] == 'executed'
+    assert l1.rpc.xrebalance(**ask)['status'] == 'executed'
+
+
 def test_limits_across_rounds(node_factory, bitcoind, plugin_opts):
     """A per-target limit is one pot across the rounds: an ask far
     beyond a source's cap stops once the cap is exhausted, instead
