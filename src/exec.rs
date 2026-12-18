@@ -233,8 +233,8 @@ fn erring_hop_index(part: &Part, data: &Value) -> Option<usize> {
 }
 
 /// Count one feedback write toward the request loop's stall check
-/// (main.rs): a round that moves nothing and bumps nothing would
-/// replan identically.
+/// and the response's more_to_explore_now (main.rs): a round that
+/// moves nothing and bumps nothing would replan identically.
 fn note_feedback(state: &State) {
     state.feedback_writes.fetch_add(1, Ordering::Relaxed);
 }
@@ -1112,6 +1112,8 @@ mod tests {
             min_part_msat: Arc::new(AtomicU64::new(0)),
             min_probability_percent: Arc::new(AtomicU64::new(0)),
             max_rounds: Arc::new(AtomicU64::new(1)),
+            repeat_wait_secs: Arc::new(AtomicU64::new(0)),
+            repeats: Arc::new(Mutex::new(crate::repeat::Repeats::default())),
             final_cltv: Arc::new(AtomicU64::new(40)),
             request_gate: Arc::new(tokio::sync::Mutex::new(())),
             feedback_writes: Arc::new(AtomicU64::new(0)),

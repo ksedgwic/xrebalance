@@ -105,6 +105,7 @@ plans as conditions change.
                amount_msat=N (maxfee_ppm=N | maxfee_msat=N)
                [label=...] [dryrun=true] [maxparts=N] [part_wait=N]
                [maxrounds=N] [min_probability_percent=N] [verbose=true]
+               [repeat_wait=N]
 
 Each `src`/`dst` element names one of the local node's channels,
 optionally with a cap on how much this request moves through it —
@@ -233,6 +234,41 @@ pending status it had when its round ended; `pending_msat` and
 `parts_pending` cover only the parts still in flight when the
 response is built.
 
+`more_to_explore_now` in the response says whether the same request,
+sent again right away, could end differently.  It is `false` when the
+request delivered nothing, left nothing pending, and nothing changed
+after its last plan: nothing was recorded and no late part gave its
+reservation back.  The next request would then start from the same
+balances and plan the same routes, so a caller can wait before
+repeating it.  The last plan decides, not the whole request: a
+request that failed parts in round 1 and then found no route, or only
+repeats of the routes it had failed, has already planned with what
+round 1 recorded and reports `false`.  `false` holds only for now: a
+channel balance that moves, or a recorded constraint that expires,
+changes the next plan.  Every other outcome reports `true`, including
+a request ended by an error in a later round.  A request with
+`maxrounds=1` returns its single round without the field.
+
+A request that reported `false` is remembered, and the same request
+sent again within the repeat wait is not planned.  Its response comes
+at once: `status` is `skipped`, `rounds_run` is 0,
+`more_to_explore_now` is `false`, and `stop_reason` says how long ago
+the remembered request ended.  The repeat wait is `repeat_wait`
+seconds, defaulting to the `xrebalance-repeat-wait` option and never
+longer than `xrebalance-constraint-age`; 0 plans the request now.
+Two requests are the same when they name the same sources and
+destinations with the same caps, the same amount, the same fee budget
+in the same form, and the same `maxparts` and
+`min_probability_percent`.  The label and the order of the channels
+do not count.  Each remembered request has its own time, and other
+requests in between do not end it.  It ends early when the spendable
+amount of one of its sources, or the receivable amount of one of its
+destinations, differs by 1% of the channel's capacity from what it
+was when the request started.  Changing an option with
+`setconfig` drops every remembered request, and so does a plugin
+restart.  A dryrun and a request with `maxrounds=1` are always
+planned.
+
 ## Checking on it
 
     lightning-cli xrebalance-stats
@@ -247,7 +283,10 @@ direction, and the timestamps of the oldest and newest.  The
 refreshes, node disables, channel exclusions; `claims` counts parts
 still in flight; `coalescer_entries` counts the cache that
 suppresses redundant layer writes; `feedback_writes` counts the
-writes of learned state since the plugin started.
+writes of learned state since the plugin started.  The `repeats`
+block counts the requests remembered as having nothing more to
+explore, and the requests answered without a plan since the plugin
+started.
 
 The plugin creates the layer on the first request that has an amount
 to move.  While the layer does not exist, the `layer` block is
@@ -285,6 +324,7 @@ setconfig`, so tuning never requires a plugin restart.
 | `xrebalance-min-part-msat=<msat>`              | 1000000 | fragment floor: the least a part may deliver                                                                                 |
 | `xrebalance-min-probability-percent=<percent>` | 0       | probability floor: the least success estimate, in percent, a part may have (`min_probability_percent` overrides; 0 disables) |
 | `xrebalance-max-rounds=<n>`                    | 50      | plan-execute rounds per request (`maxrounds` overrides; ignored on dryrun)                                                   |
+| `xrebalance-repeat-wait=<seconds>`             | 1800    | time a request that reported nothing more to explore is not planned again (`repeat_wait` overrides; 0 disables)              |
 | `xrebalance-final-cltv=<blocks>`               | 40      | final-hop cltv delta for return legs: slack for the removal handshake before lightningd's fulfilled-HTLC close deadline      |
 
 ## Installation

@@ -12,6 +12,7 @@ mod exec;
 mod onion_error;
 mod overrides;
 mod plan;
+mod repeat;
 mod spec;
 
 use anyhow::anyhow;
@@ -149,6 +150,21 @@ const OPT_MAX_ROUNDS: DefaultIntegerConfigOption = DefaultIntegerConfigOption {
     multi: false,
 };
 
+/// How long a request that ended with nothing more to explore
+/// (more_to_explore_now = false) is remembered.  The same request
+/// sent again within this time is answered at once and not planned
+/// (repeat.rs).  The time is fixed and short: how often a request is
+/// worth retrying beyond it is the caller's decision.  0 disables
+/// the skip.
+const OPT_REPEAT_WAIT: DefaultIntegerConfigOption = DefaultIntegerConfigOption {
+    name: "xrebalance-repeat-wait",
+    default: 30 * 60,
+    description: "seconds the same request is not planned again after it                   reported nothing more to explore (per-request repeat_wait                   overrides; 0 disables)",
+    deprecated: false,
+    dynamic: true,
+    multi: false,
+};
+
 /// Final-hop CLTV delta granted to each part's return leg.  The
 /// htlc_accepted hook claims the HTLC the moment it arrives, but the
 /// removal handshake still needs the peer to respond, and lightningd
@@ -211,6 +227,11 @@ pub struct State {
     /// Round cap for the tenacious loop (dynamic; read per
     /// request).
     pub max_rounds: Arc<AtomicU64>,
+    /// Seconds a request that ended with nothing more to explore is
+    /// remembered (dynamic; read per request); 0 disables the skip.
+    pub repeat_wait_secs: Arc<AtomicU64>,
+    /// The remembered requests (repeat.rs).
+    pub repeats: Arc<Mutex<repeat::Repeats>>,
     /// Final-hop cltv delta for return legs (dynamic; read per
     /// request).
     pub final_cltv: Arc<AtomicU64>,
@@ -221,7 +242,8 @@ pub struct State {
     /// Counts every feedback write (informs, exclusions, policy
     /// stores, node disables).  A round that moves nothing and
     /// leaves this unchanged would replan identically: the loop
-    /// stops instead (the stall check).
+    /// stops instead (the stall check).  The response's
+    /// more_to_explore_now reads it the same way.
     pub feedback_writes: Arc<AtomicU64>,
     /// payment_hash (hex) -> claim, consulted by htlc_accepted.
     pub claims: Arc<Mutex<HashMap<String, Claim>>>,
@@ -299,6 +321,12 @@ pub struct XRebalanceParams {
     /// unchanged either way.
     #[serde(default)]
     verbose: Option<bool>,
+    /// Repeat-wait override: seconds within which this request is
+    /// not planned again when the same request ended with nothing
+    /// more to explore; 0 plans it now.  Defaults to the
+    /// xrebalance-repeat-wait option.
+    #[serde(default)]
+    repeat_wait: Option<u64>,
 }
 
 /// Group digits with '_' for log readability: 10005958 -> 10_005_958.
@@ -346,6 +374,7 @@ async fn run() -> Result<(), Error> {
         .option(OPT_MIN_PART)
         .option(OPT_MIN_PROBABILITY)
         .option(OPT_MAX_ROUNDS)
+        .option(OPT_REPEAT_WAIT)
         .option(OPT_FINAL_CLTV)
         .notification(messages::NotificationTopic::new(TOPIC_PART))
         .rpcmethod(
@@ -384,6 +413,8 @@ async fn run() -> Result<(), Error> {
         .ok()
         .filter(|&r| r >= 1)
         .ok_or_else(|| anyhow!("xrebalance-max-rounds must be at least 1"))?;
+    let repeat_wait = u64::try_from(configured.option(&OPT_REPEAT_WAIT)?)
+        .map_err(|_| anyhow!("xrebalance-repeat-wait must not be negative"))?;
     let final_cltv = u64::try_from(configured.option(&OPT_FINAL_CLTV)?)
         .ok()
         .filter(|&c| c >= 1)
@@ -395,6 +426,8 @@ async fn run() -> Result<(), Error> {
         min_part_msat: Arc::new(AtomicU64::new(min_part)),
         min_probability_percent: Arc::new(AtomicU64::new(min_probability)),
         max_rounds: Arc::new(AtomicU64::new(max_rounds)),
+        repeat_wait_secs: Arc::new(AtomicU64::new(repeat_wait)),
+        repeats: Arc::new(Mutex::new(repeat::Repeats::default())),
         final_cltv: Arc::new(AtomicU64::new(final_cltv)),
         request_gate: Arc::new(tokio::sync::Mutex::new(())),
         feedback_writes: Arc::new(AtomicU64::new(0)),
@@ -410,7 +443,7 @@ async fn run() -> Result<(), Error> {
     log::info!(
         "xrebalance v{} started: constraint-age {}s, override-age {}s, \
          part-wait {}s, min-part {}msat, min-probability {}%, \
-         max-rounds {}, final-cltv {}",
+         max-rounds {}, repeat-wait {}s, final-cltv {}",
         env!("CARGO_PKG_VERSION"),
         eng(constraint_age),
         eng(override_age),
@@ -418,6 +451,7 @@ async fn run() -> Result<(), Error> {
         eng(min_part),
         eng(min_probability),
         eng(max_rounds),
+        eng(repeat_wait),
         final_cltv,
     );
     tokio::spawn(log_stats_hourly(plugin.state().clone()));
@@ -526,8 +560,9 @@ impl RequestTotals {
     /// more before the response is rendered, so the pending fields
     /// report only what is still in flight.  A liquidity-class
     /// failure also enters the retry-stop ledger with the
-    /// reservation it refunds.
-    fn reconcile(&mut self, state: &State, known: &mut HashSet<String>, req: &str) {
+    /// reservation it refunds.  Returns whether any outcome was
+    /// folded.
+    fn reconcile(&mut self, state: &State, known: &mut HashSet<String>, req: &str) -> bool {
         let mut records = state
             .detached_outcomes
             .lock()
@@ -537,6 +572,7 @@ impl RequestTotals {
             .filter(|h| records.contains_key(*h))
             .cloned()
             .collect();
+        let folded = !done.is_empty();
         for hash in done {
             let rec = records.remove(&hash).expect("checked present");
             known.remove(&hash);
@@ -547,11 +583,47 @@ impl RequestTotals {
                 eng(self.pending_msat)
             );
         }
+        folded
     }
 
     /// Settled plus in-flight: what the request has committed so far.
     fn committed_msat(&self) -> u64 {
         self.delivered_msat.saturating_add(self.pending_msat)
+    }
+}
+
+/// How a multi-round request ended, as far as the same request sent
+/// again is concerned.
+struct RequestEnd {
+    delivered_msat: u64,
+    /// Still in flight when the response is built.
+    pending_msat: u64,
+    /// A feedback write landed after the last plan started.
+    learned_since_plan: bool,
+    /// A detached part's outcome was folded into the totals after
+    /// the last plan started: a failure gave its reservation back.
+    folded_since_plan: bool,
+    /// A later round's planning or execution error ended the loop.
+    ended_by_error: bool,
+}
+
+impl RequestEnd {
+    /// Whether the same request, sent again right away, could end
+    /// differently.  False only when the request ended where the
+    /// next one would start: nothing delivered and nothing in flight,
+    /// so the balances are unchanged, and nothing new since its last
+    /// plan, so the next plan would be that one again.  The last plan
+    /// decides, not the whole request: one that learned in an early
+    /// round and then found no route, or only retries of routes it
+    /// had failed, has already planned with what it learned.  False
+    /// holds only for now -- a balance that moves or a learned fact
+    /// that expires changes the next plan.
+    fn more_to_explore_now(&self) -> bool {
+        self.delivered_msat > 0
+            || self.pending_msat > 0
+            || self.learned_since_plan
+            || self.folded_since_plan
+            || self.ended_by_error
     }
 }
 
@@ -648,6 +720,60 @@ async fn xrebalance(
     // blocking through the rounds is what paces a sequential driver.
     let _gate = state.request_gate.lock().await;
     let req = parsed.label.clone().unwrap_or_else(|| "?".into());
+    // The same request, sent again while its last answer still
+    // stands, is not planned again (repeat.rs).  Only the multi-round
+    // response carries more_to_explore_now, so a single-shot request
+    // is neither remembered nor skipped.
+    let repeat_key = (rounds_max > 1).then(|| {
+        repeat::RequestKey::new(
+            &parsed.sources,
+            &parsed.destinations,
+            parsed.amount_msat,
+            parsed.maxfee_ppm,
+            parsed.maxfee_msat,
+            parsed.maxparts,
+            parsed.min_probability_percent,
+        )
+    });
+    // The balances the request starts from: a remembered answer is
+    // checked against them, and this request is remembered with
+    // them.  If they cannot be read the request is neither.
+    let start_balances = match &repeat_key {
+        Some(_) => plan::channel_balances(state, &parsed.sources, &parsed.destinations)
+            .await
+            .ok(),
+        None => None,
+    };
+    if let (Some(key), Some(balances)) = (&repeat_key, &start_balances) {
+        // No answer stands past the constraint age: by then what the
+        // plugin had recorded has expired, and the next plan differs.
+        let wait = parsed
+            .repeat_wait
+            .unwrap_or_else(|| state.repeat_wait_secs.load(Ordering::Relaxed))
+            .min(state.constraint_age.load(Ordering::Relaxed));
+        let standing = state.repeats.lock().expect("repeats lock").standing_age(
+            key,
+            plan::now_secs(),
+            wait,
+            balances,
+        );
+        if let Some(age) = standing {
+            let stop_reason = format!(
+                "skipped: the same request reported nothing more to explore {} ago",
+                short_duration(age)
+            );
+            log::debug!("req {req}: finished after 0 round(s): {stop_reason}");
+            return Ok(request_response(
+                &parsed,
+                "skipped",
+                &stop_reason,
+                false,
+                &RequestTotals::default(),
+                Vec::new(),
+                0,
+            ));
+        }
+    }
     let mut rounds: Vec<serde_json::Value> = Vec::new();
     let mut totals = RequestTotals::default();
     let fragment_msat = state.min_part_msat.load(Ordering::Relaxed).max(1);
@@ -659,10 +785,18 @@ async fn xrebalance(
     // reservation instead of sitting as pending to the end of the
     // request.
     let mut detached_known: HashSet<String> = HashSet::new();
+    // For more_to_explore_now: the feedback count when the latest
+    // plan started, whether a detached part was folded since, and
+    // whether an error ended the loop.  The count is shared with the
+    // watchers of earlier requests' late parts; a write of theirs
+    // changes what the next plan sees just the same.
+    let mut fb_at_plan = state.feedback_writes.load(Ordering::Relaxed);
+    let mut folded_since_plan = false;
+    let mut ended_by_error = false;
 
     loop {
         round += 1;
-        totals.reconcile(state, &mut detached_known, &req);
+        folded_since_plan |= totals.reconcile(state, &mut detached_known, &req);
         // Amounts still in flight count as committed: if a straggler
         // later fails, this request under-delivers rather than
         // double-spending its liquidity on a retry.
@@ -686,13 +820,15 @@ async fn xrebalance(
         // Per-target limits are one pot across the rounds too.
         draw_down(&mut round_params.sources, &totals.source_committed);
         draw_down(&mut round_params.destinations, &totals.dest_committed);
-        let fb_before = state.feedback_writes.load(Ordering::Relaxed);
+        fb_at_plan = state.feedback_writes.load(Ordering::Relaxed);
+        folded_since_plan = false;
         let planned = match plan::plan(state, &round_params).await {
             Ok(p) => p,
             // A later round must not turn work already done into an
             // RPC error; report what happened instead.
             Err(e) if round > 1 => {
                 stop_reason = format!("round {round} planning failed: {e}");
+                ended_by_error = true;
                 break;
             }
             Err(e) => return Err(e),
@@ -733,6 +869,7 @@ async fn xrebalance(
             Ok(o) => o,
             Err(e) if round > 1 => {
                 stop_reason = format!("round {round} execution failed: {e}");
+                ended_by_error = true;
                 break;
             }
             Err(e) => return Err(e),
@@ -766,7 +903,7 @@ async fn xrebalance(
         }
         if outcome.delivered_msat == 0
             && outcome.pending_msat == 0
-            && state.feedback_writes.load(Ordering::Relaxed) == fb_before
+            && state.feedback_writes.load(Ordering::Relaxed) == fb_at_plan
         {
             // Nothing moved and nothing was learned: the next solve
             // would be identical.
@@ -788,16 +925,63 @@ async fn xrebalance(
     );
     // Once more, so a failure that landed after the last round is
     // not reported as pending in the response.
-    totals.reconcile(state, &mut detached_known, &req);
+    folded_since_plan |= totals.reconcile(state, &mut detached_known, &req);
+    // A watcher writes its part's feedback before the record folded
+    // above, so a part no longer pending has its write counted here.
+    let end = RequestEnd {
+        delivered_msat: totals.delivered_msat,
+        pending_msat: totals.pending_msat,
+        learned_since_plan: state.feedback_writes.load(Ordering::Relaxed) != fb_at_plan,
+        folded_since_plan,
+        ended_by_error,
+    };
+    let more_to_explore_now = end.more_to_explore_now();
+    if let (Some(key), Some(balances)) = (repeat_key, start_balances) {
+        let mut repeats = state.repeats.lock().expect("repeats lock");
+        if more_to_explore_now {
+            repeats.forget(&key);
+        } else {
+            repeats.remember(
+                key,
+                plan::now_secs(),
+                balances,
+                state.constraint_age.load(Ordering::Relaxed),
+            );
+        }
+    }
     // The parts still pending at response time are exactly this
     // request's detached parts without a terminal outcome yet.
-    let summary = summarize_rounds(&rounds, &totals, detached_known.len() as u64);
+    Ok(request_response(
+        &parsed,
+        "executed",
+        &stop_reason,
+        more_to_explore_now,
+        &totals,
+        rounds,
+        detached_known.len() as u64,
+    ))
+}
+
+/// The multi-round response: the request totals, then the summary.
+/// A skipped request renders through here as well, so both answers
+/// carry the same fields.
+fn request_response(
+    parsed: &XRebalanceParams,
+    status: &str,
+    stop_reason: &str,
+    more_to_explore_now: bool,
+    totals: &RequestTotals,
+    rounds: Vec<serde_json::Value>,
+    parts_pending: u64,
+) -> serde_json::Value {
+    let summary = summarize_rounds(&rounds, totals, parts_pending);
     let mut response = serde_json::json!({
-        "status": "executed",
+        "status": status,
         "label": parsed.label,
         "amount_msat": parsed.amount_msat,
         "rounds_run": rounds.len(),
         "stop_reason": stop_reason,
+        "more_to_explore_now": more_to_explore_now,
         "delivered_msat": totals.delivered_msat,
         "fee_msat": totals.fee_msat,
         "fee_ppm": plan::fee_ppm(totals.fee_msat, totals.delivered_msat),
@@ -807,7 +991,17 @@ async fn xrebalance(
     if parsed.verbose.unwrap_or(false) {
         response["rounds"] = serde_json::Value::Array(rounds);
     }
-    Ok(response)
+    response
+}
+
+/// A duration for a log line or a stop reason: seconds under a
+/// minute, whole minutes from there.
+fn short_duration(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs}s")
+    } else {
+        format!("{}m", secs / 60)
+    }
 }
 
 /// Digest a multi-round request into the few numbers a caller scans
@@ -1063,6 +1257,14 @@ async fn xrebalance_stats(
         }
     };
 
+    let repeats = {
+        let repeats = state.repeats.lock().expect("repeats lock");
+        json!({
+            "remembered": repeats.len(),
+            "skipped": repeats.skipped(),
+        })
+    };
+
     Ok(json!({
         "version": env!("CARGO_PKG_VERSION"),
         "options": {
@@ -1076,11 +1278,13 @@ async fn xrebalance_stats(
             "min_part_msat": state.min_part_msat.load(Ordering::Relaxed),
             "min_probability_percent": state.min_probability_percent.load(Ordering::Relaxed),
             "max_rounds": state.max_rounds.load(Ordering::Relaxed),
+            "repeat_wait": state.repeat_wait_secs.load(Ordering::Relaxed),
             "final_cltv": state.final_cltv.load(Ordering::Relaxed),
         },
         "claims": claims,
         "coalescer_entries": coalescer,
         "feedback_writes": state.feedback_writes.load(Ordering::Relaxed),
+        "repeats": repeats,
         "overrides": {
             "channel_updates": policies,
             "disabled_nodes": disabled_nodes,
@@ -1146,6 +1350,9 @@ async fn setconfig(
             }
             state.max_rounds.store(value, Ordering::Relaxed);
         }
+        "xrebalance-repeat-wait" => {
+            state.repeat_wait_secs.store(value, Ordering::Relaxed);
+        }
         "xrebalance-final-cltv" => {
             if value < 1 {
                 return Err(anyhow!("{name} must be at least 1"));
@@ -1154,6 +1361,9 @@ async fn setconfig(
         }
         _ => return Err(anyhow!("unknown dynamic option {name}")),
     }
+    // Most of these options shape a plan, so the answers remembered
+    // under the old value are dropped.
+    state.repeats.lock().expect("repeats lock").clear();
     plugin.set_option_str(&name, options::Value::Integer(value as i64))?;
     Ok(json!({}))
 }
@@ -1300,8 +1510,9 @@ async fn htlc_accepted(
 mod tests {
     use super::exec::DetachedOutcomeRecord;
     use super::{
-        draw_down, eng, layer_counts, percent, secs_until_next_hour, spec::ChanSpec, stats_line,
-        summarize_rounds, try_claim, Claim, ClaimVerdict, RequestTotals,
+        draw_down, eng, layer_counts, percent, secs_until_next_hour, short_duration,
+        spec::ChanSpec, stats_line, summarize_rounds, try_claim, Claim, ClaimVerdict, RequestEnd,
+        RequestTotals,
     };
     use serde_json::json;
     use std::collections::HashMap;
@@ -1401,6 +1612,57 @@ mod tests {
         assert_eq!(specs[2].max_msat, Some(0));
         // Untouched targets keep their full cap.
         assert_eq!(specs[3].max_msat, Some(700));
+    }
+
+    /// A request that ended with nothing delivered, nothing in
+    /// flight and nothing new since its last plan.
+    fn settled() -> RequestEnd {
+        RequestEnd {
+            delivered_msat: 0,
+            pending_msat: 0,
+            learned_since_plan: false,
+            folded_since_plan: false,
+            ended_by_error: false,
+        }
+    }
+
+    // The next identical request would start from the same balances
+    // and plan the same: nothing more to explore now.
+    #[test]
+    fn nothing_moved_and_nothing_new_leaves_nothing_to_explore() {
+        assert!(!settled().more_to_explore_now());
+    }
+
+    // Each of the five alone gives the next request something
+    // different: a moved or reserved balance, a new fact, a
+    // reservation given back, or an error in place of an outcome.
+    #[test]
+    fn any_change_leaves_more_to_explore() {
+        let ends = [
+            RequestEnd {
+                delivered_msat: 1,
+                ..settled()
+            },
+            RequestEnd {
+                pending_msat: 1,
+                ..settled()
+            },
+            RequestEnd {
+                learned_since_plan: true,
+                ..settled()
+            },
+            RequestEnd {
+                folded_since_plan: true,
+                ..settled()
+            },
+            RequestEnd {
+                ended_by_error: true,
+                ..settled()
+            },
+        ];
+        for end in ends {
+            assert!(end.more_to_explore_now());
+        }
     }
 
     #[test]
@@ -1785,6 +2047,14 @@ mod tests {
             "stats: layer absent; \
              overrides exclusions=0 channel_updates=0 disabled_nodes=0; feedback_writes=0",
         );
+    }
+
+    #[test]
+    fn short_duration_is_seconds_then_whole_minutes() {
+        assert_eq!(short_duration(0), "0s");
+        assert_eq!(short_duration(59), "59s");
+        assert_eq!(short_duration(60), "1m");
+        assert_eq!(short_duration(1_799), "29m");
     }
 
     #[test]
